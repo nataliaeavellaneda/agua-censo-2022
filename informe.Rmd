@@ -1,0 +1,422 @@
+---
+title: "¿Dónde está la desigualdad en el acceso al agua de red en Argentina?"
+subtitle: "Un análisis reproducible por departamento con el Censo 2022"
+lang: es
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float:
+      collapsed: false
+    number_sections: true
+    theme: flatly
+    self_contained: true
+    df_print: kable
+    highlight: tango
+---
+
+```{css, echo = FALSE}
+body { font-family: "Times New Roman", Times, serif; font-size: 12pt; text-align: justify; line-height: 1.45; }
+h1.title { font-size: 26px; margin-top: 10px; }
+h3.subtitle { font-size: 18px; color: #444; }
+h1, h2, h3, h4 { font-family: "Times New Roman", Times, serif; text-align: left; }
+h1 { font-size: 22px; margin-top: 36px; } h2 { font-size: 18px; margin-top: 26px; }
+.portada { text-align: center; margin: 10px 0 30px 0; padding: 18px 0; border-top: 1px solid #ddd; border-bottom: 1px solid #ddd; }
+.portada p { margin: 3px 0; text-align: center; }
+.portada img { width: 230px; margin-bottom: 12px; }
+.resumen { background: #f4f7fb; border-left: 4px solid #257de0; padding: 12px 18px; margin: 18px 0 26px 0; }
+table { font-size: 10.5pt; margin: 10px auto 6px auto; }
+table th { text-align: left; }
+table td:first-child { white-space: nowrap; }
+.caption, caption { color: #444; font-size: 10.5pt; text-align: left; }
+.fuente { font-size: 10pt; color: #555; margin-top: 2px; }
+.hipotesis { border: 1px solid #ccd9ea; padding: 10px 16px; border-radius: 4px; background: #fbfcfe; }
+.referencias p { padding-left: 2em; text-indent: -2em; text-align: left; }
+pre, code { font-size: 9.5pt; }
+```
+
+```{r configuracion, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "100%")
+options(knitr.kable.NA = "—")
+
+# Paquetes: se instalan solo los que falten
+paquetes <- c("readxl", "dplyr", "tidyr", "readr", "stringr", "purrr",
+              "ggplot2", "sf", "leaflet", "knitr", "rmarkdown")
+faltantes <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltantes) > 0) install.packages(faltantes, repos = "https://cloud.r-project.org")
+
+library(dplyr)
+library(sf)
+library(leaflet)
+
+# Se corre el proyecto completo. Los controles quedan guardados para mostrarlos.
+correr <- function(script) {
+  avisos <- character()
+  withCallingHandlers(
+    invisible(capture.output(source(file.path("codigo", script), encoding = "UTF-8"))),
+    message = function(m) {
+      avisos <<- c(avisos, conditionMessage(m))
+      invokeRestart("muffleMessage")
+    })
+  avisos
+}
+controles <- correr("01_limpieza.R")
+invisible(correr("02_cuadros.R"))
+invisible(correr("03_graficos.R"))
+
+# Formato de números en castellano
+num <- function(x, d = 1) format(round(x, d), nsmall = d, big.mark = ".", decimal.mark = ",")
+ent <- function(x) format(round(x), big.mark = ".", decimal.mark = ",")
+tabla <- function(x, ...) knitr::kable(x, format.args = list(big.mark = ".", decimal.mark = ","), ...)
+
+# Datos que se citan en el texto (todos salen de los cuadros)
+pais <- departamentos |>
+  summarise(pct = 100 * sum(hogares_con_red) / sum(hogares),
+            hogares = sum(hogares), personas = sum(personas),
+            sin_red = sum(personas_sin_red), ninos = sum(ninos_0_4_sin_red))
+fila <- function(cuadro, columna, valor, dato) cuadro[[dato]][cuadro[[columna]] == valor]
+pct_c2 <- function(p) fila(cuadro_2, "Provincia", p, "% de hogares con red pública")
+desc <- function(nivel, tipo = "% de las diferencias (cada hogar cuenta igual)") fila(cuadro_3, "Nivel", nivel, tipo)
+d_reg  <- desc("Entre regiones")
+d_prov <- desc("Entre provincias de una misma región")
+d_dpto <- desc("Entre departamentos de una misma provincia")
+d_dpto_sp <- desc("Entre departamentos de una misma provincia", "% de las diferencias (cada departamento cuenta igual)")
+gba_sin_red <- fila(cuadro_1, "Región", "Gran Buenos Aires", "Personas que viven en hogares sin red")
+n_dptos_menos_mitad <- sum(departamentos$pct_red < 50)
+ranking <- departamentos |> arrange(pct_red)
+urbano <- function(r) fila(cuadro_5, "Región", r, "% de hogares con red: urbano")
+clima <- function(r, n) fila(cuadro_6, "Región", r, paste("% de hogares con red: nivel educativo", n))
+pozo <- function(r) fila(cuadro_7, "Región", r, "% de hogares con agua de pozo y desagüe en el terreno")
+```
+
+<div class="portada">
+<img src="documentos/logo_flacso_ceia.png" alt="FLACSO Argentina y CEIA">
+<p><strong>FLACSO Argentina · Centro de Estadística e Informática Aplicada (CEIA)</strong></p>
+<p>Diploma Superior en Metodología y Técnicas de Investigación Aplicadas en Ciencias Sociales</p>
+<p>Seminario: Ciencia de Datos Aplicada a las Ciencias Sociales y a las Políticas Públicas</p>
+<p>Profesor: Dr. Felipe Ruiz Bruzzone</p>
+<p>Estudiantes: Natalia Avellaneda y Camila Rayen Godoy Peirone</p>
+<p>Diciembre de 2026</p>
+</div>
+
+<div class="resumen">
+**Resumen.** El acceso al agua de red es una condición básica de vida y un derecho. Este trabajo se pregunta dónde están las mayores diferencias en ese acceso en Argentina: entre las grandes regiones del país, entre provincias o entre departamentos de una misma provincia. Para responderlo se usaron los datos del Censo 2022 de los 527 departamentos del país, procesados en R. El `r num(pais$pct)`% de los hogares tiene agua de red, pero `r num(pais$sin_red / 1e6, 2)` millones de personas viven sin ella. El resultado principal es que el `r num(d_dpto)`% de las diferencias se da entre departamentos de una misma provincia, y solo el `r num(d_reg)`% entre regiones. Los departamentos con menos acceso son de dos tipos: zonas rurales del norte y partidos urbanos del conurbano bonaerense, que en conjunto tiene menos acceso (`r num(pct_c2("Buenos Aires (conurbano)"))`%) que cualquier provincia del país.
+</div>
+
+# Presentación del caso analizado
+
+## Tema y delimitación
+
+El trabajo estudia qué hogares tienen agua de red pública (agua corriente) en Argentina. Los datos son del Censo Nacional de Población, Hogares y Viviendas, realizado el 18 de mayo de 2022. Se analiza todo el país, dividido en sus 527 departamentos (en la provincia de Buenos Aires se llaman partidos y en la Ciudad de Buenos Aires, comunas). Los departamentos se agrupan en 24 provincias y en las seis regiones que usa el INDEC: Gran Buenos Aires, Pampeana, Noroeste, Noreste, Cuyo y Patagonia. Lo que se mide son hogares; la cantidad de personas se usa para saber a cuánta gente afecta el problema.
+
+## Contexto de relevancia
+
+El acceso al agua para consumo es un derecho humano inalienable y un eje central del debate sobre justicia hídrica, en el que la participación democrática en las políticas de agua y saneamiento resulta decisiva (Cáceres y Forcinito, 2022; Piccolo y Forcinito, 2024). Desde el enfoque de los servicios ecosistémicos —entendidos como los componentes y procesos de los ecosistemas que la sociedad consume o disfruta y que sostienen su bienestar—, se explicita el vínculo entre la vida humana y el funcionamiento ecológico para orientar decisiones de uso, protección y gestión (Daily, 1997; Boyd y Banzhaf, 2007; Quétier et al., 2007; Luck et al., 2009; Quijas et al., 2010; Laterra et al., 2011; Díaz et al., 2015; como se cita en Llanes et al., 2022).
+
+Entre esos servicios, los hídricos presentan una complejidad particular: ningún otro material circula por la biosfera ni entra y sale de los hogares a tasas tan altas de masa, tiempo y distancia (Schlesinger y Bernhardt, 2013, como se cita en Llanes et al., 2022). Sus flujos operan en múltiples escalas espaciales —por lo general intermedias entre lo local y lo global— dictadas por recorridos hidrológicos que enlazan ecosistemas proveedores con poblaciones demandantes (Jobbágy et al., 2021, como se cita en Llanes et al., 2022). En la práctica, la provisión de agua potable y la disposición cloacal se apoyan en conexiones naturales y en su prolongación mediante infraestructura gris a lo largo de decenas, cientos o miles de kilómetros, lo que dificulta representar y administrar el recorrido completo del servicio desde el territorio hasta las personas (Jobbágy et al., 2021, como se cita en Llanes et al., 2022).
+
+En Argentina, ese desafío biofísico se superpone con una arquitectura institucional fragmentada. Al tratarse de un sistema federal, la gestión de los recursos hídricos está delegada constitucionalmente en las provincias, que a su vez sostienen arreglos regulatorios y de gobernanza muy diversos (Trimble et al., 2021a, como se cita en Llanes et al., 2022). Esta multiplicidad de actores y jurisdicciones impide contar hoy con un registro integrado, sistemático y oficial de la infraestructura dura (captación, tratamiento, redes) y blanda (marcos y sistemas institucionales) que opera en todas las ciudades del país.
+
+Las asimetrías del ciclo hidrosocial también se expresan en el balance entre captación y descarga. En las ciudades conectadas a redes públicas de saneamiento, la disposición final se concentra sobre todo en ríos y arroyos internos (26,6 %), mientras que entre la población urbana sin red cloacal pesa fuertemente el vuelco sobre acuíferos libres; en conjunto, la mayoría de las ciudades argentinas no devuelve las aguas residuales al mismo sistema que las abastece y predominan los trasvases desde fuentes subterráneas hacia cursos internos (Llanes et al., 2022, p. 1141).
+
+Sobre este trasfondo —y ante la ausencia de catastros unificados de infraestructura y gobernanza—, este informe propone un ejercicio reproducible en R con datos del Censo 2022 para localizar dónde se concentra la desigualdad en el acceso a la red pública y qué brechas socio-territoriales quedan visibles cuando se desagrega el territorio más allá de los promedios agregados.
+
+El acceso a la red pública es un derecho prioritario y fundamental, aunque el mismo no garantiza la calidad del agua. El Censo 2022 permite medir ese acceso en todo el país y con mucho detalle, hasta el nivel de cada departamento.
+
+En este sentido, al considerar dónde están las diferencias territoriales en este acceso, posibilita una herramienta estratégica basada en datos para el diseño e implementación de políticas públicas.
+
+## Relevancia para las ciencias sociales computacionales
+
+Según Rosati et al. (2023), las ciencias sociales computacionales combinan tres cosas: preguntas propias de las ciencias sociales, datos de distintas fuentes y el uso de programación para automatizar buena parte de la investigación. Este trabajo reúne las tres. La pregunta, sobre desigualdad, es clásica en las ciencias sociales. Los datos combinan cuadros del censo, totales oficiales para verificarlos y mapas. Y todo el trabajo, desde leer los archivos del INDEC hasta dibujar el mapa, se hace con código.
+
+El censo es una fuente tradicional. Salganik (2019) llama a este tipo de datos "ya hechos": no se produjeron para responder esta pregunta, y hay que adaptarlos. El aporte de la programación no está en la cantidad de datos, sino en tres cosas: convertir cuadros pensados para leer en tablas que se pueden analizar, revisar automáticamente que no haya errores y dejar todo el proceso escrito para que cualquiera pueda repetirlo (Rodríguez-Sánchez et al., 2016).
+
+## Pregunta e hipótesis
+
+**Pregunta de investigación.** ¿Dónde están las mayores diferencias en el acceso al agua de red en Argentina: entre regiones, entre provincias de una misma región o entre departamentos de una misma provincia?
+
+<div class="hipotesis">
+**Hipótesis 1.** La mayor parte de las diferencias está dentro de cada provincia, entre sus departamentos. Un primer análisis, hecho con los resultados provisionales del censo, ya mostraba grandes diferencias dentro de cada provincia.
+
+**Hipótesis 2.** La falta de agua de red no es solo un problema de las zonas rurales: también hay una falta importante en zonas urbanas, sobre todo en el conurbano bonaerense.
+</div>
+
+Además, se describe cómo son los lugares y los hogares que quedan sin red.
+
+# Definiciones metodológicas del caso analizado
+
+## Fuentes de información
+
+- **Censo 2022 (INDEC).** Resultados definitivos, consultados en REDATAM 7, el sistema del INDEC para pedir cuadros del censo por internet (INDEC, 2024). La pregunta del censo que se usa es de dónde viene el agua que el hogar usa para beber y cocinar. Se considera que un hogar tiene acceso cuando esa agua viene de la red pública.
+- **Totales oficiales del INDEC** de hogares y personas de cada provincia, que se usan para verificar que los datos estén completos.
+- **Mapa de los departamentos**, basado en la cartografía del INDEC y tomado de un repositorio público usado por el paquete de R `geoAr`.
+
+En clase se presentó el paquete de R `censo2022arg` para trabajar con el censo. No pudo usarse: el INDEC retiró de su página, el 4 de mayo de 2026, los archivos que ese paquete necesita. Por eso los datos se pidieron directamente al sistema del INDEC, y cada pedido quedó guardado. Se pidieron cinco cuadros que cruzan de dónde viene el agua con otras características, siempre por departamento. Un sexto cuadro sale de sumar uno de ellos:
+
+| Cuadro | De dónde viene el agua, cruzado con | Qué cuenta |
+|---|---|---|
+| A | Solo el departamento (sale de sumar el cuadro C) | Hogares |
+| B | Si la zona es urbana o rural | Hogares |
+| C | Nivel educativo del hogar | Hogares |
+| D | Hacinamiento (personas por cuarto) | Hogares |
+| E | Edad, en grupos de cinco años | Personas |
+| F | Adónde va el desagüe del inodoro | Hogares con inodoro |
+
+El "clima educativo del hogar" es la medida del INDEC para el nivel educativo: el promedio de años de estudio de las personas adultas del hogar.
+
+## Selección de casos y representatividad
+
+No se eligió una muestra: el censo cuenta a todos los hogares, y se analizan los 527 departamentos sin dejar ninguno afuera. En total son `r ent(pais$hogares)` hogares y `r ent(pais$personas)` personas. Quedan afuera las personas que viven en lugares colectivos (hospitales, cárceles, residencias) y las personas en situación de calle, porque el INDEC las censa por separado.
+
+## Procesamiento computacional
+
+El trabajo sigue los tres pasos que en clase se presentaron como "extraer, transformar y cargar" (Khan et al., 2024). Las carpetas se ordenaron como propone el Protocolo TIER, visto en clase: los datos originales, los datos procesados, el código y los resultados van separados, y un solo archivo corre todo de principio a fin (Project TIER, s.f.).
+
+1. **Extraer.** Se descargaron los seis cuadros del sistema del INDEC y se guardaron sin tocarlos. Cada pedido quedó guardado en la carpeta `codigo/consultas_redatam`, para poder repetirlo.
+2. **Transformar.** Los cuadros del INDEC vienen armados para leer, con un bloque por departamento. El código los convierte en tablas ordenadas, con una fila por departamento y categoría (Wickham et al., 2023), y agrupa las fuentes de agua en seis tipos: red pública, perforación con bomba a motor, perforación con bomba manual, pozo sin bomba, cisterna o agua de lluvia o río, y otras.
+3. **Revisar y guardar.** Antes de guardar las tablas, el código revisa que los números cierren. Si algo no coincide, se detiene y avisa. Esta fue la revisión en esta versión del informe:
+
+```{r controles, comment = ""}
+cat(trimws(controles[startsWith(controles, "OK")]), sep = "\n")
+```
+
+**Uso de inteligencia artificial.** Para la programación en R se usó Claude (Anthropic), un asistente de inteligencia artificial, como se trabajó en la clase 7 del seminario. Se usó para elegir paquetes, escribir y corregir código, encontrar errores y preparar los gráficos y los mapas. Cada resultado se verificó con las revisiones automáticas descritas arriba. La pregunta, el diseño y la interpretación fueron definidos y revisados por las autoras.
+
+## Técnicas de análisis
+
+**Indicador.** Porcentaje de hogares cuya agua para beber y cocinar viene de la red pública. Se calcula para cada departamento, cada provincia y cada región.
+
+**Cómo se mide dónde están las diferencias.** Las diferencias entre los 527 departamentos se dividen en tres partes que suman el 100%:
+
+- **Entre regiones:** cuánto se diferencian las seis regiones entre sí.
+- **Entre provincias de una misma región:** cuánto se diferencia cada provincia del promedio de su región.
+- **Entre departamentos de una misma provincia:** cuánto se diferencia cada departamento del promedio de su provincia.
+
+Si dentro de cada provincia todos los departamentos fueran parecidos y las regiones muy distintas, la mayor parte caería en la primera. Si dentro de cada provincia conviven departamentos con mucho y con poco acceso, la mayor parte cae en la tercera. Es la misma idea del análisis de varianza, que separa las diferencias "entre grupos" de las diferencias "dentro de los grupos" (Ritchey, 2008).
+
+El cálculo se hace de dos maneras. En la primera, cada departamento pesa según su cantidad de hogares, así cuenta lo mismo cada hogar. En la segunda, todos los departamentos pesan igual. El conurbano y el resto de la provincia de Buenos Aires se tratan por separado, porque el INDEC los ubica en regiones distintas. El cálculo completo está en el código (`02_cuadros.R`, en el anexo).
+
+**Cruces.** Porcentaje de hogares con red según la zona (urbana o rural) y según el nivel educativo del hogar, en cada región.
+
+**Mapas.** Mapas en los que cada departamento se pinta según su porcentaje de hogares sin red: uno fijo y otro interactivo, hechos en R con los paquetes `sf`, `ggplot2` y `leaflet`.
+
+# Hallazgos y conclusiones del caso analizado
+
+## Panorama general
+
+El `r num(pais$pct)`% de los hogares del país tiene agua de red pública. Sin embargo, `r num(pais$sin_red / 1e6, 2)` millones de personas viven en hogares sin red, entre ellas `r ent(pais$ninos)` niñas y niños de 0 a 4 años. Gran Buenos Aires reúne `r num(gba_sin_red / 1e6, 2)` millones de esas personas, el `r num(100 * gba_sin_red / pais$sin_red, 0)`% del total.
+
+```{r cuadro-1}
+tabla(cuadro_1, caption = "Cuadro 1. Hogares con agua de red pública, por región")
+```
+<p class="fuente">Fuente: elaboración propia con base en datos del INDEC. Censo Nacional de Población, Hogares y Viviendas 2022, procesado con Redatam 7. Vale para todos los cuadros y gráficos.</p>
+
+El cuadro combina dos medidas a propósito. El porcentaje se calcula sobre **hogares**, porque el censo pregunta de dónde viene el agua a cada hogar. Las columnas de **personas** cuentan a quienes viven en esos hogares sin red (cuadro E), para mostrar a cuánta gente afecta el problema. Todos los demás porcentajes del informe también se calculan sobre hogares.
+
+Las regiones no son tan distintas entre sí. Pero las dos últimas columnas muestran algo importante: dentro de cada región hay departamentos donde casi todos tienen red y otros donde muy pocos la tienen.
+
+## Hallazgo 1: las diferencias están sobre todo dentro de cada provincia
+
+```{r grafico-1, fig.width = 9, fig.height = 3.6}
+g1
+```
+
+```{r cuadro-3}
+tabla(cuadro_3, caption = "Cuadro 3. Dónde están las diferencias entre departamentos (% del total)")
+```
+
+El `r num(d_dpto)`% de las diferencias está entre departamentos de una misma provincia. Las diferencias entre provincias de una misma región explican el `r num(d_prov)`%, y las diferencias entre regiones, solo el `r num(d_reg)`%. Con el otro cálculo, en el que todos los departamentos pesan igual, el resultado es parecido (`r num(d_dpto_sp)`%). Se confirma la hipótesis 1.
+
+El gráfico por provincia muestra lo mismo. El conurbano bonaerense, con `r num(pct_c2("Buenos Aires (conurbano)"))`% de hogares con red, tiene menos acceso que cualquier provincia del país, incluso menos que Chaco (`r num(pct_c2("Chaco"))`%) y Formosa (`r num(pct_c2("Formosa"))`%). Al lado, la Ciudad de Buenos Aires llega al `r num(pct_c2("Ciudad de Buenos Aires"))`%.
+
+```{r grafico-2, fig.width = 8, fig.height = 8, out.width = "85%"}
+g2
+```
+
+## El mapa
+
+En `r n_dptos_menos_mitad` departamentos, menos de la mitad de los hogares tiene agua de red. El mapa muestra que no están todos juntos: hay zonas en el norte (Chaco, Santiago del Estero, Formosa) y en los partidos más alejados del centro del conurbano, rodeadas de departamentos con mucho mejor acceso.
+
+```{r grafico-3, fig.width = 6.5, fig.height = 10, out.width = "70%"}
+g3
+```
+
+```{r grafico-4, fig.width = 9, fig.height = 8, out.width = "90%"}
+g4
+```
+
+El mapa de detalle de Gran Buenos Aires se incluye porque sus partidos y comunas son muy chicos en el mapa del país y no se distinguen, y porque allí vive el `r num(100 * gba_sin_red / pais$sin_red, 0)`% de las personas sin red. No implica que las carencias del resto del país sean menos importantes.
+
+**Mapa interactivo.** Se puede acercar y pasar el mouse por cada departamento para ver su dato.
+
+```{r mapa-interactivo, out.width = "100%"}
+nombres_mapa <- a_hogares |>
+  mutate(codigo_mapa = dplyr::recode(codigo_departamento, !!!equivalencias)) |>
+  group_by(codigo_mapa) |>
+  summarise(departamento = paste(unique(departamento), collapse = " y "),
+            codigo_provincia = first(codigo_provincia),
+            hogares = sum(hogares), .groups = "drop") |>
+  left_join(provincias |> select(codigo_provincia, provincia), by = "codigo_provincia")
+
+mapa_web <- con_datos |>
+  select(codigo_mapa, pct_sin_red, rango) |>
+  left_join(nombres_mapa, by = "codigo_mapa") |>
+  st_simplify(dTolerance = 300, preserveTopology = TRUE)
+
+paleta <- colorFactor(azules, domain = levels(mapa_web$rango), ordered = TRUE)
+etiquetas <- sprintf("<strong>%s</strong> (%s)<br>Hogares sin agua de red: %s%%<br>Hogares: %s",
+                     mapa_web$departamento, mapa_web$provincia,
+                     num(mapa_web$pct_sin_red), ent(mapa_web$hogares)) |>
+  lapply(htmltools::HTML)
+
+leaflet(mapa_web, height = 620) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addPolygons(fillColor = ~paleta(rango), fillOpacity = 0.85, color = "white", weight = 0.4,
+              label = etiquetas,
+              highlightOptions = highlightOptions(weight = 2, color = "#191919", bringToFront = TRUE)) |>
+  addLegend(pal = paleta, values = ~rango, title = "Hogares sin<br>agua de red", opacity = 0.9) |>
+  setView(lng = -64, lat = -38, zoom = 4)
+```
+
+
+## Hallazgo 2: la falta de red es rural y también urbana
+
+Los departamentos con menos acceso son de dos tipos. Por un lado, zonas rurales del norte, como `r ranking$departamento[1]` (`r ranking$provincia[1]`, `r num(ranking$pct_red[1])`%) y `r ranking$departamento[2]` (`r ranking$provincia[2]`, `r num(ranking$pct_red[2])`%), donde además la mayoría de los hogares tiene un nivel educativo bajo. Por otro, partidos urbanos y muy poblados del conurbano, como Malvinas Argentinas y José C. Paz.
+
+```{r cuadro-4}
+tabla(head(cuadro_4, 12), caption = "Cuadro 4. Los 12 departamentos con menos acceso (el archivo de resultados incluye los 20 primeros)")
+```
+
+El cuadro ordena los departamentos por porcentaje, pero sus tamaños son muy distintos, y por eso incluye la cantidad de hogares sin red. Un porcentaje bajo en un departamento chico afecta a pocos hogares; en un partido grande del conurbano, a decenas de miles. Por ejemplo, Mitre (Santiago del Estero) tiene `r ent(fila(cuadro_4, "Departamento", "Mitre", "Hogares sin red"))` hogares sin red, y Malvinas Argentinas, `r ent(fila(cuadro_4, "Departamento", "Malvinas Argentinas", "Hogares sin red"))`.
+
+En las regiones con zonas rurales, el acceso por lo general a la red pública es menor. Pero en las zonas urbanas de Gran Buenos Aires solo el `r num(urbano("Gran Buenos Aires"))`% de los hogares tiene red, menos que en las zonas urbanas de cualquier otra región. Se confirma la hipótesis 2: hay una falta de red urbana, concentrada en el conurbano.
+
+```{r cuadro-5}
+tabla(cuadro_5, caption = "Cuadro 5. Porcentaje de hogares con agua de red según la zona, por región")
+```
+
+## Hallazgo 3: la falta de red se suma a otras desventajas
+
+En todas las regiones, cuanto mayor es el nivel educativo del hogar, más hogares tienen red. Las diferencias más grandes están en Gran Buenos Aires (`r num(clima("Gran Buenos Aires", "muy bajo"))`% en los hogares de nivel educativo muy bajo, frente a `r num(clima("Gran Buenos Aires", "muy alto"))`% en los de nivel muy alto) y en el Noreste (`r num(clima("Noreste", "muy bajo"))`% frente a `r num(clima("Noreste", "muy alto"))`%).
+
+```{r cuadro-6}
+tabla(cuadro_6, caption = "Cuadro 6. Porcentaje de hogares con agua de red según el nivel educativo del hogar, por región")
+```
+
+Donde no hay red, el agua suele venir de una perforación o un pozo en el mismo terreno. En Gran Buenos Aires, el `r num(pozo("Gran Buenos Aires"))`% de los hogares con inodoro saca el agua de un pozo o perforación y, a la vez, tiene el desagüe del inodoro en su propio terreno. En el Noreste es el `r num(pozo("Noreste"))`%, y en la región Pampeana, el `r num(pozo("Pampeana"))`%. El censo no mide si el agua es segura, pero tener el pozo de agua y el desagüe en el mismo terreno es una situación de posible riesgo.
+
+```{r cuadro-7}
+tabla(cuadro_7, caption = "Cuadro 7. Hogares con agua de pozo y desagüe en el propio terreno, por región")
+```
+
+## Conclusiones
+
+1. **Las diferencias en el acceso al agua de red están sobre todo dentro de cada provincia.** Ocho de cada diez partes de las diferencias se dan entre departamentos de una misma provincia. Los promedios por región o por provincia esconden la mayor parte del problema, y para planificar hay que mirar departamento por departamento.
+2. **La falta de red no es solo rural.** Hay dos situaciones distintas: las zonas rurales del norte y los partidos urbanos del conurbano, que tienen el acceso más bajo del país aunque están en el área más poblada.
+3. **La falta de red se suma a otras desigualdades.** Es más frecuente en los hogares con menor nivel educativo, afecta a más de medio millón de niñas y niños pequeños y muchas veces va junto con desagües en el propio terreno.
+
+# Evaluación crítica de posibilidades y limitaciones
+
+**Aporte al debate de las ciencias sociales.** El trabajo mide dónde están las diferencias, algo que no se ve cuando solo se informan promedios nacionales o provinciales. Además, muestra que una fuente tradicional como el censo, trabajada con programación, permite responder preguntas que los cuadros publicados no responden. Como plantean Rosati et al. (2023), lo nuevo de las ciencias sociales computacionales está sobre todo en el método: preguntas conocidas, herramientas nuevas. Las tablas ordenadas por departamento quedan disponibles para que otras personas las usen.
+
+**Alcance y validez de las fuentes.** El censo cuenta a todos los hogares y permite llegar hasta el nivel de cada departamento, pero tiene límites:
+
+- dice de dónde viene el agua, pero no si es segura ni si llega siempre: un hogar con red puede tener cortes o poca presión;
+- no incluye a quienes viven en lugares colectivos ni a las personas en situación de calle;
+- es una foto de 2022 y no muestra cómo cambió la situación con el tiempo;
+- como es un dato "ya hecho" (Salganik, 2019), no trae información que sería útil, como cuánto cuesta el agua o qué tan lejos está la red.
+
+Durante el trabajo, el INDEC retiró de su página los archivos que usaba el paquete `censo2022arg`. Esto muestra un problema que señalan Lazer et al. (2020): la investigación depende de datos que manejan otras instituciones. Por último, el mapa usa límites de departamentos anteriores a 2022; por eso Chascomús y Lezama, y Río Grande y Tolhuin, aparecen juntos. Como control externo, el total de hogares sin agua de red coincide exactamente con el que publica la plataforma Poblaciones (De Grande y Salvia, 2024): `r ent(sum(departamentos$hogares) - sum(departamentos$hogares_con_red))` hogares. Otros trabajos también usan el Censo 2022 para medir el bienestar con mapas, como el Índice de Calidad de Vida del CONICET (Instituto de Geografía, Historia y Ciencias Sociales e Instituto Superior de Ingeniería de Software Tandil, 2025).
+
+Más allá de su valor para dimensionar brechas territoriales, el indicador censal equipara de forma implícita la conexión declarada a la red pública con el acceso efectivo al agua. Sin embargo, desde una perspectiva situada, el agua no es solo una variable de infraestructura fija: su accesibilidad real depende de la continuidad del servicio, la presión, la calidad y los costos que las estadísticas de 2022 no registran. Cuando la red es intermitente o inexistente, el déficit no recae de manera abstracta sobre el "hogar", sino que se resuelve mediante prácticas cotidianas y trabajos de cuidado —acarreo, almacenamiento, hervido, limpieza y atención de enfermedades— que suelen distribuirse de forma desigual al interior de las familias, especialmente en contextos con niñas y niños pequeños. Asimismo, interpretar las perforaciones o captaciones locales únicamente como "rezago" corre el riesgo de simplificar realidades rurales, campesinas e indígenas donde conviven distintas estrategias hídricas frente al abandono histórico de obras troncales. Por ello, los mapas y porcentajes presentados deben leerse como una radiografía de desigualdades estructurales que invita a complementar el análisis censal con etnografías, datos de calidad del servicio y una mirada de cuenca que trascienda los límites administrativos de cada departamento.
+
+**Delimitación del recuadro cartográfico.** El desdoble de la provincia de Buenos Aires en conurbano y resto sigue la regionalización del INDEC, que ubica a los 24 partidos del conurbano en la región Gran Buenos Aires y al resto de la provincia en la región Pampeana. El mapa de detalle del Gran Buenos Aires responde a una razón de escala, y no al supuesto de que las carencias del resto del país sean secundarias u homogéneas. De hecho, el propio análisis muestra que la mayor parte de la desigualdad ocurre dentro de cada provincia y que los núcleos de menor cobertura se reparten entre zonas rurales del norte y partidos metropolitanos. Por ello, este recuadro debe leerse como un ejercicio acotado de escala y no como una jerarquía normativa sobre el interior.
+
+**Pertinencia de las técnicas.** Dividir las diferencias en tres partes es un método simple, fácil de explicar y que responde directamente a la pregunta. Tiene tres límites:
+
+- el resultado depende de cómo se agrupen los departamentos (aquí, con las regiones del INDEC);
+- describe dónde están las diferencias, pero no explica por qué existen;
+- un dato de un departamento entero no dice cómo es cada hogar. Por eso, los cruces por zona y por nivel educativo se calcularon contando hogares, no con promedios de departamentos.
+
+Hay departamentos de unos pocos cientos de hogares y otros de más de cien mil. Por eso se hicieron los dos cálculos, con y sin tener en cuenta el tamaño, y los dos dan la misma conclusión.
+
+**Escala administrativa, MAUP y gobernanza de cuencas.** Los resultados dependen en parte del recorte territorial elegido —lo que en geografía cuantitativa se conoce como problema de la unidad areal modificable (MAUP)—: agrupar los 527 departamentos en las seis regiones del INDEC, separar el conurbano bonaerense o sintetizar una provincia en un único promedio altera tanto la magnitud de las brechas como el peso relativo de cada jurisdicción. Asimismo, aunque la descomposición sugiere que gran parte de la dispersión se juega dentro de cada provincia, planificar exclusivamente «departamento por departamento» no resuelve problemas que son interjurisdiccionales por naturaleza. La gestión del agua opera sobre cuencas hidrográficas, acuíferos compartidos y sistemas metropolitanos integrados; por ello, el diagnóstico departamental debe leerse como una capa de focalización y no como sustituto de instancias de coordinación metropolitana o de cuenca.
+
+**Presentación de los resultados.** El informe es reproducible: el texto, los cuadros, los gráficos y los mapas salen del mismo código y de los mismos datos. Es el nivel más alto de reproducibilidad que describen Rodríguez-Sánchez et al. (2016). Las revisiones automáticas contra los totales oficiales reducen el riesgo de errores.
+
+**Cómo se podría seguir.** Si el INDEC vuelve a publicar los datos completos del censo, se podría estudiar cada hogar y buscar explicaciones de las diferencias. También se podría comparar con el Censo 2010, sumar datos sobre la calidad del servicio y comparar con otros países de la región, como México.
+
+# Cómo reproducir este trabajo
+
+El proyecto completo (datos originales del INDEC, código, resultados y este informe) está disponible en:
+**<https://github.com/nataliaeavellaneda/agua-censo-2022>**
+
+1. Descargar el proyecto: en esa página, apretar el botón verde **Code**, elegir **Download ZIP** y descomprimir el archivo.
+2. Instalar R y RStudio.
+3. Abrir el archivo `agua-censo-2022.Rproj`.
+4. Para repetir todo el procesamiento, escribir `source("codigo/00_correr_todo.R")` en la consola de RStudio.
+5. Para volver a generar este informe, abrir `informe.Rmd` y apretar el botón **Knit**.
+
+Los paquetes necesarios se instalan solos la primera vez. El detalle de carpetas, datos y consultas está en el archivo `README.md`.
+
+# Referencias {.unnumbered}
+
+<div class="referencias">
+
+Anthropic. (2026). *Claude* [Asistente de inteligencia artificial]. https://claude.ai
+
+Cáceres, V. L. y Forcinito, K. (2022). ¿Hacia una transición hídrica justa en América Latina? Aportes para el debate. *Prácticas de Oficio*, (29), 1-29.
+
+De Grande, P. y Salvia, A. (2024). Acceso a agua de red. Indicadores del Censo Nacional de Población, Hogares y Viviendas, 2022 [Conjunto de datos y mapa interactivo]. Poblaciones. https://mapa.poblaciones.org/handle/257701/6301
+
+INDEC. (2024). *Censo Nacional de Población, Hogares y Viviendas 2022. Resultados definitivos. Base de datos REDATAM. Aspectos metodológicos*. Instituto Nacional de Estadística y Censos.
+
+Instituto de Geografía, Historia y Ciencias Sociales e Instituto Superior de Ingeniería de Software Tandil. (2025). Índice de Calidad de Vida (ICV): Mapa interactivo con datos del Censo 2022 [Mapa interactivo]. Consejo Nacional de Investigaciones Científicas y Técnicas; Universidad Nacional del Centro de la Provincia de Buenos Aires. https://igehcs.conicet.gov.ar/mapa-interactivo-indice-de-calidad-de-vida/
+
+Khan, B., Jan, S., Khan, W. y Chughtai, M. I. (2024). An overview of ETL techniques, tools, processes and evaluations in data warehousing. *Journal on Big Data*, 6(1), 1-20. https://doi.org/10.32604/jbd.2023.046223
+
+Lazer, D., Pentland, A., Watts, D. J., Aral, S., Athey, S., Contractor, N., Freelon, D., González-Bailón, S., King, G., Margetts, H., Nelson, A., Salganik, M. J., Strohmaier, M., Vespignani, A. y Wagner, C. (2020). Computational social science: Obstacles and opportunities. *Science*, 369(6507), 1060-1062.
+
+Llanes, A. L., Poca, M., Jiménez, Y. G., Castellanos, G., Gómez, B. M., Marchese, M., Lana, N. B., Pascual, M., Albariño, R., Barral, M. P., Pascual, J., Clavijo, A., Díaz, B., Pessacg, N. y Jobbágy, E. G. (2022). ¿De dónde viene y a dónde va el agua de las ciudades? Base de datos integrada para 243 centros urbanos argentinos. *Ecología Austral*, 32(3), 1133-1149. https://doi.org/10.25260/EA.22.32.3.0.2028
+
+Piccolo, P. y Forcinito, K. (2024). Acceso desigual al agua y al saneamiento en Argentina 2010-2022. Indicadores y factores de riesgo en las Provincias de Buenos Aires y Santa Fe. *Fundamentos*, (1), 80-92. https://doi.org/10.5281/zenodo.12774351
+
+Project TIER. (s.f.). *TIER Protocol 4.0*. Teaching Integrity in Empirical Research.
+
+Ritchey, F. (2008). *Estadística para las ciencias sociales*. McGraw-Hill Interamericana.
+
+Rodríguez-Sánchez, F., Pérez-Luque, A. J., Bartomeus, I. y Varela, S. (2016). Ciencia reproducible: qué, por qué, cómo. *Ecosistemas*, 25(2), 83-92. https://doi.org/10.7818/ECOS.2016.25-2.11
+
+Rosati, G., Chazarreta, A., Domenech Burin, L., Piñeyrúa, F. y Maguire, T. (2023). Ciencias sociales computacionales. Un estado de la cuestión y una agenda de investigación. *Papeles de Trabajo*, número especial "25 años de la Escuela IDAES", 59-69.
+
+Salganik, M. J. (2019). *Bit by bit: Social research in the digital age*. Princeton University Press.
+
+Wickham, H., Çetinkaya-Rundel, M. y Grolemund, G. (2023). *R for data science* (2.ª ed.). O'Reilly.
+
+</div>
+
+# Anexo: código completo {.unnumbered}
+
+El código está en la carpeta `codigo`. Se reproduce acá para que el informe pueda leerse completo.
+
+<details><summary>01_limpieza.R: lectura, limpieza y controles</summary>
+```{r, code = readLines(file.path("codigo", "01_limpieza.R"), encoding = "UTF-8"), eval = FALSE, echo = TRUE}
+```
+</details>
+
+<details><summary>02_cuadros.R: cuadros de resultados y descomposición</summary>
+```{r, code = readLines(file.path("codigo", "02_cuadros.R"), encoding = "UTF-8"), eval = FALSE, echo = TRUE}
+```
+</details>
+
+<details><summary>03_graficos.R: gráficos y mapas</summary>
+```{r, code = readLines(file.path("codigo", "03_graficos.R"), encoding = "UTF-8"), eval = FALSE, echo = TRUE}
+```
+</details>
+
+<details><summary>Versión de R y paquetes usados</summary>
+```{r sesion, comment = ""}
+sessionInfo()
+```
+</details>
